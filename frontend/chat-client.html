@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chat Client with Replies</title>
+    <style>
+        :root{ --bg:#f6f8fb; --card:#fff; --accent:#2563eb; --muted:#6b7280; --bubble:#eef2ff; --me-bubble:#dcfce7; }
+        body{ margin:0; font-family:Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Arial; background:var(--bg); color:#111827 }
+        .app{ max-width:980px; margin:28px auto; padding:20px }
+        header{ display:flex; align-items:center; justify-content:space-between }
+        header h1{ margin:0; font-size:1.25rem }
+        .controls{ display:flex; gap:8px; align-items:center }
+        .controls input{ padding:8px 10px; border:1px solid #e5e7eb; border-radius:6px }
+        .controls button{ background:var(--accent); color:#fff; border:none; padding:8px 12px; border-radius:6px; cursor:pointer }
+        .card{ background:var(--card); padding:12px; border-radius:10px; box-shadow:0 6px 18px rgba(15,23,42,0.06); margin-top:12px }
+        #messages{ height:420px; overflow:auto; padding:12px; border-radius:8px; border:1px solid #e6eef8; background:linear-gradient(180deg,#fff,#fbfdff) }
+        .msg{ margin-bottom:10px }
+        .bubble{ background:var(--bubble); padding:10px 12px; border-radius:8px; display:inline-block }
+        .meta{ font-size:0.88rem; color:var(--muted); margin-bottom:6px }
+        .reply-snippet{ font-style:italic; color:var(--muted); font-size:0.85rem; margin-bottom:6px }
+        .reply-btn{ background:#fff; border:1px solid #e5e7eb; padding:4px 8px; border-radius:6px; cursor:pointer }
+        .replies{ margin-left:16px; border-left:2px dashed rgba(99,102,241,0.06); padding-left:12px }
+        .composer{ display:flex; gap:8px; margin-top:12px }
+        #msgInput{ flex:1; padding:10px 12px; border-radius:8px; border:1px solid #e5e7eb }
+        #status{ color:var(--muted); font-size:0.9rem }
+        @media (max-width:640px){ .app{ margin:10px } #messages{ height:300px } }
+    </style>
+</head>
+<body>
+
+<div class="app">
+    <header>
+        <h1>Chat Room</h1>
+        <div class="controls">
+            <input id="room" placeholder="Room ID" />
+            <input id="user" placeholder="Your Name" />
+            <button onclick="connectWS()">Connect</button>
+        </div>
+    </header>
+
+    <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+            <strong>Messages</strong>
+            <span id="status">Not connected</span>
+        </div>
+
+        <div id="messages" style="margin-top:10px"></div>
+
+        <div class="composer">
+            <input id="msgInput" placeholder="Type a message..." />
+            <button onclick="sendMessage()">Send</button>
+        </div>
+    </div>
+
+<script>
+let ws;
+let replyToId = null;
+const messagesMap = {}; // id -> DOM element
+const messagesData = {}; // id -> message object (for lookup of parent info)
+
+const BACKEND_HOST = "localhost";
+const BACKEND_PORT = 8000;
+
+function connectWS() {
+    const room = document.getElementById('room').value;
+    const user = document.getElementById('user').value;
+
+    if (!room || !user) {
+        alert("Enter Room ID and User Name!");
+        return;
+    }
+
+    ws = new WebSocket(`ws://${BACKEND_HOST}:${BACKEND_PORT}/ws/${room}/${user}`);
+
+    ws.onopen = () => {
+        console.log("Connected to WebSocket");
+        const s = document.getElementById('status'); if (s) s.innerText = 'Connected';
+    };
+
+    ws.onmessage = (event) => {
+        const msgBox = document.getElementById('messages');
+        const data = JSON.parse(event.data);
+
+        // Determine message id for wiring (use _id if present)
+        const msgId = data._id || data.id || data.content;
+        const displayUser = data.user || data.sender_id || 'unknown';
+
+        function renderMessageWithReplies(doc) {
+            const parentId = doc._id || doc.id || doc.content;
+            // store the full doc for lookup by reply id
+            messagesData[parentId] = doc;
+
+            let el = messagesMap[parentId];
+            if (!el) {
+                el = document.createElement('div');
+                messagesMap[parentId] = el;
+                msgBox.appendChild(el);
+            }
+
+            // Recursive renderer for a message node and its nested replies
+            function renderNode(node, indent = 0) {
+                const nodeId = node._id || node.id || node.content;
+                const nodeUser = node.user || node.sender_id || 'unknown';
+                let replyText = '';
+                if (node.reply_to) {
+                    // try to resolve parent message info from in-memory map
+                    const parent = messagesData[node.reply_to];
+                    if (parent) {
+                        const parentUser = parent.user || parent.sender_id || 'unknown';
+                        const parentSnippet = (parent.content || '').substring(0, 60);
+                        replyText = `<i>reply to: ${parentUser}: ${parentSnippet}</i> `;
+                    } else {
+                        // fallback to raw id
+                        replyText = `<i>reply to: ${node.reply_to}</i> `;
+                    }
+                }
+
+                // render this node with a Reply button that targets its own id
+                let html = `<div style="margin-left:${indent}px" data-msgid="${nodeId}">` +
+                    `<b>${nodeUser}</b>: ${replyText}${node.content} ` +
+                    `<button onclick="setReply('${nodeId}')">Reply</button>`;
+
+                // render children (if any)
+                const children = node.replies || [];
+                if (children.length > 0) {
+                    html += '<div>' + children.map(c => renderNode(c, indent + 20)).join('') + '</div>';
+                }
+
+                html += '</div>';
+                return html;
+            }
+
+            el.innerHTML = renderNode(doc, 0);
+            msgBox.scrollTop = msgBox.scrollHeight;
+    }
+
+        // If this payload looks like a full parent document with replies, update
+        // the parent element. Otherwise append as a normal message.
+        if (data.replies && data._id) {
+            renderMessageWithReplies(data);
+        } else {
+            // store the message data for reply lookup
+            messagesData[msgId] = data;
+
+            const replyText = data.reply_to ? null : '';
+            // if this message is a reply, try to show parent info
+            let computedReplyText = '';
+            if (data.reply_to) {
+                const parent = messagesData[data.reply_to];
+                if (parent) {
+                    const parentUser = parent.user || parent.sender_id || 'unknown';
+                    const parentSnippet = (parent.content || '').substring(0, 60);
+                    computedReplyText = `<i>reply to: ${parentUser}: ${parentSnippet}</i> `;
+                } else {
+                    computedReplyText = `<i>reply to: ${data.reply_to}</i> `;
+                }
+            }
+
+            const msgElem = document.createElement("div");
+            msgElem.innerHTML = `<b>${displayUser}</b>: ${computedReplyText}${data.content} <button onclick="setReply('${msgId}')">Reply</button>`;
+            messagesMap[msgId] = msgElem;
+            msgBox.appendChild(msgElem);
+            msgBox.scrollTop = msgBox.scrollHeight;
+        }
+    }
+}
+
+function sendMessage() {
+    const input = document.getElementById('msgInput');
+    const content = input.value.trim();
+    if (!content) return;
+
+    ws.send(JSON.stringify({
+        content: content,
+        reply_to: replyToId
+    }));
+
+    input.value = "";
+    replyToId = null;
+}
+
+function setReply(messageContent) {
+    replyToId = messageContent;
+    document.getElementById('msgInput').placeholder = `Replying to: ${messageContent}`;
+}
+</script>
+
+</body>
+</html>

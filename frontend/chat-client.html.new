@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp-like Chat</title>
+  <style>
+    /* Colors and base */
+    :root{
+      --wh-bg: #e5ddd5;
+      --panel: #ffffff;
+      --accent: #25D366; /* whatsapp green */
+      --muted: #657786;
+      --me-bubble: #dcf8c6;
+      --other-bubble: #ffffff;
+      --shadow: rgba(0,0,0,0.06);
+    }
+
+    html,body{ height:100%; margin:0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; background:var(--wh-bg); }
+    .container{ max-width:1000px; height:100vh; margin:0 auto; display:flex; align-items:stretch; padding:18px 12px; box-sizing:border-box }
+
+    /* Center card similar to WhatsApp Web column */
+    .chat-card{ flex:1; max-width:820px; margin:0 auto; display:flex; flex-direction:column; border-radius:12px; overflow:hidden; box-shadow:0 10px 30px var(--shadow); background:var(--panel) }
+
+    /* Header */
+    .chat-header{ display:flex; align-items:center; gap:12px; padding:14px 16px; border-bottom:1px solid #eee }
+    .avatar{ width:44px; height:44px; border-radius:50%; background:#cbd5e1; display:flex; align-items:center; justify-content:center; font-weight:700; color:#1f2937 }
+    .title{ display:flex; flex-direction:column }
+    .title .name{ font-weight:700; font-size:1rem }
+    .title .sub{ font-size:0.85rem; color:var(--muted) }
+
+    .header-controls{ margin-left:auto; display:flex; gap:8px; align-items:center }
+    .connect-input{ border-radius:8px; border:1px solid #eee; padding:8px 10px; width:120px }
+    .connect-btn{ background:var(--accent); color:white; border:none; padding:8px 12px; border-radius:8px; cursor:pointer }
+
+    /* Messages area */
+    .messages{ flex:1; padding:18px; overflow:auto; background-image: radial-gradient(circle at 10% 10%, rgba(0,0,0,0.02) 0, transparent 2%), linear-gradient(#f8fbf8,#f2f6f2); }
+    .msg-list{ display:flex; flex-direction:column; gap:8px; max-width:820px }
+
+    .msg-row{ display:flex; align-items:flex-end; gap:8px }
+    .msg-row.me{ justify-content:flex-end }
+    .msg-bubble{ padding:10px 12px; border-radius:12px; max-width:66%; box-shadow:0 1px 0 rgba(0,0,0,0.04); position:relative }
+    .msg-bubble.me{ background:var(--me-bubble); border-bottom-right-radius:3px }
+    .msg-bubble.other{ background:var(--other-bubble); border-bottom-left-radius:3px }
+
+    .reply-preview{ font-size:0.82rem; color:var(--muted); background:rgba(0,0,0,0.03); padding:6px; border-radius:8px; margin-bottom:6px }
+    .msg-meta{ display:flex; gap:8px; font-size:0.75rem; color:var(--muted); margin-top:6px; justify-content:flex-end }
+    .msg-row.me .msg-meta{ justify-content:flex-end }
+
+    /* Composer */
+    .composer{ display:flex; gap:8px; padding:12px 14px; border-top:1px solid #eee; align-items:center }
+    .composer .left-actions{ display:flex; gap:8px; align-items:center }
+    .composer input[type="text"]{ flex:1; padding:10px 12px; border-radius:20px; border:1px solid #e6e6e6 }
+    .send-btn{ background:var(--accent); color:white; border:none; width:44px; height:44px; border-radius:50%; cursor:pointer; display:flex; align-items:center; justify-content:center }
+
+    /* small screens */
+    @media (max-width:640px){ .container{ padding:8px } .connect-input{ width:90px } .msg-bubble{ max-width:80% } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="chat-card">
+      <div class="chat-header">
+        <div class="avatar" id="headerAvatar">C</div>
+        <div class="title">
+          <div class="name" id="roomTitle">Chat Room</div>
+          <div class="sub" id="connectionStatus">Not connected</div>
+        </div>
+
+        <div class="header-controls">
+          <input id="room" class="connect-input" placeholder="Room ID" />
+          <input id="user" class="connect-input" placeholder="Your name" />
+          <button id="connectBtn" class="connect-btn" onclick="connectWS()">Connect</button>
+        </div>
+      </div>
+
+      <div class="messages" id="messages">
+        <div class="msg-list" id="msg-list"></div>
+      </div>
+
+      <div class="composer">
+        <div class="left-actions">
+          <button class="reply-btn" title="Attach">📎</button>
+        </div>
+        <input id="msgInput" type="text" placeholder="Type a message" onkeypress="handleKeyPress(event)" />
+        <button class="send-btn" onclick="sendMessage()">➤</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // WebSocket chat client adapted to WhatsApp-like UI
+    let ws;
+    let currentUser = '';
+    let replyToId = null;
+    const messagesData = {}; // id -> message object
+
+    const BACKEND_HOST = 'localhost';
+    const BACKEND_PORT = 8000;
+
+    function connectWS(){
+      const room = document.getElementById('room').value.trim();
+      const user = document.getElementById('user').value.trim();
+      if(!room || !user){ alert('Enter room and name'); return }
+      currentUser = user;
+      document.getElementById('roomTitle').textContent = `Room: ${room}`;
+
+      ws = new WebSocket(`ws://${BACKEND_HOST}:${BACKEND_PORT}/ws/${room}/${user}`);
+
+      ws.onopen = () => {
+        document.getElementById('connectionStatus').textContent = 'Connected';
+      };
+
+      ws.onmessage = (ev) => {
+        try{
+          const data = JSON.parse(ev.data);
+          // If server sends a full parent doc (with _id and replies) replace
+          // the top-level message, otherwise append simple message.
+          if(data && data._id && Array.isArray(data.replies)){
+            // normalize id
+            renderTopLevelMessage(data);
+          } else {
+            // normal single message
+            renderSingleMessage(data);
+          }
+        }catch(e){ console.error('ws parse',e) }
+      };
+
+      ws.onclose = () => { document.getElementById('connectionStatus').textContent = 'Disconnected' };
+      ws.onerror = (e) => { console.error('ws err',e); document.getElementById('connectionStatus').textContent = 'Error' };
+    }
+
+    function normalizeId(x){ return x? String(x): null }
+
+    function renderTopLevelMessage(doc){
+      const id = normalizeId(doc._id || doc.id || doc.content);
+      // normalize nested ids recursively
+      function normalize(node){ if(!node) return; if(node._id) node._id = String(node._id); node.replies = node.replies || []; node.replies.forEach(normalize) }
+      normalize(doc);
+      messagesData[id] = doc;
+
+      const existing = document.querySelector(`[data-msgid='${id}']`);
+      const el = makeMessageElement(doc, id);
+      if(existing){ existing.replaceWith(el) }
+      else { document.getElementById('msg-list').appendChild(el) }
+      scrollToBottom();
+    }
+
+    function renderSingleMessage(data){
+      const id = normalizeId(data._id || data.id || data.content || Math.random());
+      messagesData[id] = data;
+
+      // if this message is a reply and the client already has parent, update tree
+      if(data.reply_to){
+        // try to find parent top-level doc
+        const parentTop = messagesData[data.reply_to] && messagesData[data.reply_to]._id ? messagesData[data.reply_to]._id : null;
+        // best-effort: if server sends parent later it will replace
+      }
+
+      const el = makeMessageElement(data, id);
+      document.getElementById('msg-list').appendChild(el);
+      scrollToBottom();
+    }
+
+    function makeMessageElement(node, topId){
+      // If node has replies and represents a top-level message (node._id)
+      const isTop = !!node._id;
+      const id = topId || normalizeId(node._id || node.id || node.content || Math.random());
+
+      // build the wrapper
+      const wrapper = document.createElement('div');
+      wrapper.className = 'msg-row ' + ((node.user === currentUser)? 'me' : '');
+      wrapper.dataset.msgid = id;
+
+      const bubble = document.createElement('div');
+      bubble.className = 'msg-bubble ' + ((node.user === currentUser)? 'me':'other');
+
+      // reply preview for this node if it's a reply
+      if(node.reply_to){
+        const parent = messagesData[node.reply_to];
+        const rp = document.createElement('div');
+        rp.className = 'reply-preview';
+        if(parent){ rp.textContent = `${parent.user||parent.sender_id||'unknown'}: ${truncate(parent.content || '', 60)}` }
+        else { rp.textContent = `Reply to: ${truncate(String(node.reply_to), 24)}` }
+        bubble.appendChild(rp);
+      }
+
+      const content = document.createElement('div');
+      content.textContent = node.content || '';
+      bubble.appendChild(content);
+
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      const time = document.createElement('span'); time.textContent = (node.timestamp)? formatTime(node.timestamp) : new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+      meta.appendChild(time);
+      bubble.appendChild(meta);
+
+      // reply button
+      const replyBtn = document.createElement('button'); replyBtn.className='reply-btn'; replyBtn.textContent='↩'; replyBtn.onclick = () => setReply(id);
+      bubble.appendChild(replyBtn);
+
+      wrapper.appendChild(bubble);
+
+      // if node has nested replies (render under parent)
+      if(Array.isArray(node.replies) && node.replies.length>0){
+        const repliesContainer = document.createElement('div'); repliesContainer.className='replies';
+        node.replies.forEach(r => {
+          // r may not have normalized _id; do best-effort
+          if(r._id) r._id = String(r._id);
+          const childEl = makeMessageElement(r, r._id || (id + ':' + Math.random()));
+          repliesContainer.appendChild(childEl);
+          // store nested message object for lookup
+          if(r._id) messagesData[r._id] = r;
+        });
+        wrapper.appendChild(repliesContainer);
+      }
+
+      return wrapper;
+    }
+
+    function truncate(s,n){ if(!s) return ''; return s.length>n? s.slice(0,n-1)+'…': s }
+    function formatTime(ts){ try{ const d=new Date(ts); return d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) }catch(e){ return '' } }
+    function scrollToBottom(){ const ms = document.getElementById('messages'); ms.scrollTop = ms.scrollHeight; }
+
+    function sendMessage(){
+      const input = document.getElementById('msgInput');
+      const content = input.value.trim();
+      if(!content || !ws || ws.readyState !== WebSocket.OPEN) return;
+      const payload = { content, reply_to: replyToId };
+      ws.send(JSON.stringify(payload));
+      input.value = '';
+      replyToId = null;
+      input.placeholder = 'Type a message';
+    }
+
+    function setReply(msgId){ replyToId = msgId; const input = document.getElementById('msgInput'); const m = messagesData[msgId]; if(m){ input.placeholder = `Replying to ${m.user||m.sender_id||'unknown'}: ${truncate(m.content||'',30)}` } input.focus(); }
+
+    function handleKeyPress(e){ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); sendMessage(); } }
+
+    // Demo welcome
+    window.addEventListener('DOMContentLoaded', ()=>{
+      const w = { _id:'welcome', user:'System', content:'Welcome — enter room & name then Connect to chat', timestamp: new Date().toISOString(), replies:[] };
+      renderTopLevelMessage(w);
+    });
+  </script>
+</body>
+</html>
